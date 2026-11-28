@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FLOP Testnet Monitor</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html { color-scheme: dark; }
+  body { background: #070b14; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .card {
+    background: linear-gradient(180deg, rgba(30,41,59,.55), rgba(15,23,42,.65));
+    border: 1px solid rgba(51,65,85,.8);
+    border-radius: 1rem;
+    padding: 1.1rem 1.25rem;
+  }
+  .card h2 {
+    font-size: .72rem; letter-spacing: .14em; text-transform: uppercase;
+    color: #94a3b8; font-weight: 600; margin-bottom: .8rem;
+    display: flex; align-items: center; gap: .5rem;
+  }
+  .lbl { font-size: .68rem; letter-spacing: .08em; text-transform: uppercase; color: #7d8aa0; }
+  .val { font-size: 1.35rem; font-weight: 650; color: #f1f5f9; line-height: 1.25; }
+  .sub { font-size: .8rem; color: #94a3b8; }
+  @keyframes pulse-dot { 0%,100% { opacity: 1; transform: scale(1);} 50% { opacity: .45; transform: scale(.8);} }
+  .pulse { animation: pulse-dot 1.6s ease-in-out infinite; }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(6px);} to { opacity: 1; transform: translateY(0);} }
+  .fade-up { animation: fadeUp .45s ease both; }
+  .pill { transition: background-color .4s ease, color .4s ease, border-color .4s ease; }
+  .scroll-thin::-webkit-scrollbar { width: 6px; }
+  .scroll-thin::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: .45rem .6rem; font-size: .78rem; border-bottom: 1px solid rgba(51,65,85,.55); white-space: nowrap; }
+  th { color: #7d8aa0; font-weight: 600; text-transform: uppercase; letter-spacing: .06em; font-size: .65rem; }
+  input[type="text"] { outline: none; }
+  input[type="text"]:focus { border-color: #22d3ee !important; }
+</style>
+</head>
+<body class="min-h-screen text-slate-200 antialiased overflow-x-hidden">
+<div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-5 sm:py-7">
+
+  <!-- Header -->
+  <header class="flex flex-wrap items-center gap-3 sm:gap-4 mb-6">
+    <svg viewBox="0 0 64 64" class="w-11 h-11 shrink-0" aria-hidden="true">
+      <defs>
+        <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#818cf8"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#0b1120" stroke="#1e293b"/>
+      <path d="M20 46 V18 h24 v6.5 H27.5 v5.5 H42 v6.5 H27.5 V46 Z" fill="url(#lg)"/>
+      <circle cx="47" cy="45" r="4" fill="#22d3ee"/>
+    </svg>
+    <div class="min-w-0 flex-1">
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-50 leading-tight">FLOP Testnet Monitor</h1>
+      <p class="text-xs sm:text-sm text-slate-400 truncate">Read-only network dashboard · <span class="mono">wss://testnet.flop.network</span> · no private keys</p>
+    </div>
+    <div class="flex flex-col items-end gap-1">
+      <span id="status-pill" class="pill inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-semibold bg-slate-800 text-slate-300 border-slate-600">
+        <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-slate-400"></span>
+        <span id="status-text">Connecting…</span>
+      </span>
+      <span id="updated" class="text-[11px] text-slate-500 mono">—</span>
+    </div>
+  </header>
+
+  <!-- Cards grid -->
+  <main class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
+
+    <!-- Chain -->
+    <section class="card fade-up">
+      <h2>⛓ Chain <span id="chain-name" class="normal-case tracking-normal text-slate-500 mono text-[11px]"></span></h2>
+      <div class="grid grid-cols-3 gap-3">
+        <div><div class="lbl">Head</div><div class="val mono" id="chain-head">—</div></div>
+        <div><div class="lbl">Finalized</div><div class="val mono" id="chain-fin">—</div></div>
+        <div><div class="lbl">Fin. lag</div><div class="val mono" id="chain-lag">—</div></div>
+      </div>
+      <p class="sub mt-3" id="chain-conn">—</p>
+    </section>
+
+    <!-- Wallet -->
+    <section class="card fade-up">
+      <h2>👛 Watched wallet</h2>
+      <p class="mono text-[11px] text-slate-400 break-all" id="wallet-addr">—</p>
+      <div class="grid grid-cols-3 gap-3 mt-3">
+        <div><div class="lbl">Free</div><div class="val mono" id="wallet-free">—</div></div>
+        <div><div class="lbl">Reserved</div><div class="val mono" id="wallet-reserved">—</div></div>
+        <div><div class="lbl">Total</div><div class="val mono" id="wallet-total">—</div></div>
+      </div>
+      <form id="wallet-form" class="mt-4 flex gap-2">
+        <input id="wallet-input" type="text" placeholder="SS58 address to watch…"
+          class="mono flex-1 min-w-0 bg-slate-900/70 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-600" />
+        <button type="submit" class="shrink-0 rounded-lg bg-cyan-600/80 hover:bg-cyan-500/80 active:scale-95 transition px-3 py-1.5 text-xs font-semibold text-white">Watch</button>
+      </form>
+    </section>
+
+    <!-- Faucet -->
+    <section class="card fade-up">
+      <h2>🚰 Faucet <span class="mono text-[11px] text-slate-500 normal-case tracking-normal" id="faucet-ver"></span></h2>
+      <div class="flex items-baseline gap-3 flex-wrap">
+        <div class="val" id="faucet-label">—</div>
+        <span class="sub mono" id="faucet-status">—</span>
+      </div>
+      <div class="grid grid-cols-2 gap-x-3 gap-y-2 mt-3 text-sm">
+        <div><div class="lbl">Balance</div><div class="mono text-slate-100" id="faucet-balance">—</div></div>
+        <div><div class="lbl">Latency</div><div class="mono text-slate-100" id="faucet-latency">—</div></div>
+        <div><div class="lbl">Indexer lag</div><div class="mono text-slate-100" id="faucet-lag">—</div></div>
+        <div><div class="lbl">Signer</div><div class="mono text-slate-100" id="faucet-signer">—</div></div>
+      </div>
+      <p class="sub mt-3 mono text-[11px]" id="faucet-heads">—</p>
+    </section>
+
+    <!-- Gateway -->
+    <section class="card fade-up">
+      <h2>🌐 Gateway</h2>
+      <div class="val" id="gateway-name">—</div>
+      <div class="grid grid-cols-3 gap-3 mt-3">
+        <div><div class="lbl">Version</div><div class="mono text-slate-100" id="gateway-version">—</div></div>
+        <div><div class="lbl">Latency</div><div class="mono text-slate-100" id="gateway-latency">—</div></div>
+        <div><div class="lbl">HTTP</div><div class="mono text-slate-100" id="gateway-http">—</div></div>
+      </div>
+      <p class="sub mt-3 mono text-[11px] break-all">gateway.testnet.flop.network</p>
+    </section>
+
+    <!-- Channels -->
+    <section class="card fade-up md:col-span-2">
+      <h2>🧮 Compute channels
+        <span class="ml-auto mono text-[11px] normal-case tracking-normal text-slate-500" id="channels-meta"></span>
+      </h2>
+      <p class="sub mb-2" id="channels-note">Scanning on-chain ComputeChannel.Channels storage…</p>
+      <div class="overflow-x-auto scroll-thin max-h-72 overflow-y-auto">
+        <table>
+          <thead><tr>
+            <th>Channel</th><th>State</th><th>Miner</th><th>Model</th><th>Escrow</th><th>Opened</th>
+          </tr></thead>
+          <tbody id="channels-body">
+            <tr><td colspan="6" class="text-slate-500">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Event log -->
+    <section class="card fade-up">
+      <h2>📜 Event log</h2>
+      <ul id="events" class="space-y-2 max-h-72 overflow-y-auto scroll-thin pr-1 text-[13px]">
+        <li class="text-slate-500">Waiting for first snapshot…</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer class="mt-6 text-center text-[11px] text-slate-600">
+    Auto-refresh every 5 s · Data: Substrate RPC (read-only), faucet /health, gateway root · FLOP Testnet Monitor
+  </footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => (n === null || n === undefined || n === "") ? "—" : Number(n).toLocaleString("en-US");
+const short = (a, n=10) => !a ? "—" : (a.length > n*2+3 ? a.slice(0,n) + "…" + a.slice(-n) : a);
+let lastUpdated = null;
+let currentWallet = null;
+
+const PILL_STYLES = {
+  Online:   ["bg-emerald-500/15 text-emerald-300 border-emerald-500/40", "bg-emerald-400"],
+  Degraded: ["bg-amber-500/15 text-amber-300 border-amber-500/40", "bg-amber-400"],
+  Down:     ["bg-rose-500/15 text-rose-300 border-rose-500/40", "bg-rose-400"],
+};
+
+function setStatus(status) {
+  const [pill, dot] = PILL_STYLES[status] || PILL_STYLES.Down;
+  $("status-pill").className = "pill inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-sm font-semibold " + pill;
+  $("status-dot").className = "w-2.5 h-2.5 rounded-full pulse " + dot;
+  $("status-text").textContent = status;
+}
+
+function render(d) {
+  setStatus(d.overall_status || "Down");
+  if (d.updated_at) lastUpdated = new Date(d.updated_at);
+
+  const c = d.chain || {};
+  $("chain-name").textContent = c.name || "";
+  $("chain-head").textContent = fmt(c.head);
+  $("chain-fin").textContent = fmt(c.finalized);
+  $("chain-lag").textContent = fmt(c.finality_lag);
+  $("chain-conn").textContent = c.connected
+    ? (c.stale ? "Connected · data stale" : "Connected · live")
+    : ("Disconnected" + (c.error ? " · " + c.error : ""));
+
+  const w = d.wallet || {};
+  currentWallet = w.address || currentWallet;
+  $("wallet-addr").textContent = w.address || "—";
+  $("wallet-addr").title = w.address || "";
+  const sym = w.symbol || "FLOP";
+  $("wallet-free").textContent = w.free != null ? w.free + " " + sym : "—";
+  $("wallet-reserved").textContent = w.reserved != null ? w.reserved : "—";
+  $("wallet-total").textContent = w.total != null ? w.total : "—";
+
+  const f = (d.services || {}).faucet || {};
+  $("faucet-label").textContent = f.ok ? (f.label || "—") : "Unreachable";
+  $("faucet-status").textContent = f.ok ? ("status: " + (f.status ?? "—") + " · ready: " + (f.ready ?? "—")) : (f.error || "");
+  $("faucet-ver").textContent = f.version ? "v" + f.version : "";
+  $("faucet-balance").textContent = f.balance != null ? f.balance + " FLOP" : "—";
+  $("faucet-latency").textContent = f.latency_ms != null ? f.latency_ms + " ms" : "—";
+  $("faucet-lag").textContent = f.indexer_lag != null ? f.indexer_lag + " blocks" : "—";
+  $("faucet-signer").textContent = f.signer_ok === true ? "OK" : (f.signer_ok === false ? "FAIL" : "—");
+  $("faucet-heads").textContent = (f.indexed_head != null)
+    ? `indexed ${fmt(f.indexed_head)} / chain ${fmt(f.chain_head)}` : "—";
+
+  const g = (d.services || {}).gateway || {};
+  $("gateway-name").textContent = g.ok ? (g.name || "Reachable") : "Unreachable";
+  $("gateway-version").textContent = g.version ? "v" + g.version : "—";
+  $("gateway-latency").textContent = g.latency_ms != null ? g.latency_ms + " ms" : "—";
+  $("gateway-http").textContent = g.http_status ?? "—";
+
+  const meta = d.channels_meta || {};
+  const chans = d.channels || [];
+  $("channels-meta").textContent =
+    (meta.total != null ? `${fmt(meta.total)} scanned · ${fmt(meta.count)} active` : "") +
+    (meta.stale ? " · stale" : "") +
+    (meta.last_scan_at ? " · " + new Date(meta.last_scan_at).toLocaleTimeString() : "");
+  $("channels-note").textContent = meta.note || "";
+  if (!chans.length) {
+    $("channels-body").innerHTML = '<tr><td colspan="6" class="text-slate-500">No channels in the latest scan yet.</td></tr>';
+  } else {
+    $("channels-body").innerHTML = chans.slice(0, 60).map(ch => {
+      const st = ch.state || "Unknown";
+      const cls = st === "Closed" ? "text-slate-500" : (st === "Open" || st === "Active" ? "text-emerald-300" : "text-amber-300");
+      return `<tr>
+        <td class="mono" title="${ch.id || ""}">${short(ch.id, 8)}</td>
+        <td class="${cls} font-semibold">${st}</td>
+        <td class="mono" title="${ch.miner || ""}">${short(ch.miner, 6)}</td>
+        <td class="mono" title="${ch.model_hash || ""}">${short(ch.model_hash, 8)}</td>
+        <td class="mono">${ch.escrow != null ? ch.escrow + " FLOP" : "—"}</td>
+        <td class="mono">${fmt(ch.opened_at)}</td></tr>`;
+    }).join("");
+  }
+
+  const evs = d.events || [];
+  $("events").innerHTML = evs.length ? evs.map(e =>
+    `<li class="flex gap-2"><span class="mono text-slate-500 shrink-0">${e.time}</span>
+     <span class="shrink-0 rounded bg-slate-800 border border-slate-700 px-1.5 text-[10px] uppercase tracking-wide text-slate-400 h-fit">${e.category}</span>
+     <span class="text-slate-300 break-words min-w-0">${e.message}</span></li>`).join("")
+    : '<li class="text-slate-500">No events yet.</li>';
+}
+
+async function tick() {
+  try {
+    const qs = currentWallet ? "?wallet=" + encodeURIComponent(currentWallet) : "";
+    const r = await fetch("/api/status" + qs, { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    render(await r.json());
+  } catch (e) {
+    setStatus("Down");
+    $("updated").textContent = "API unreachable: " + e.message;
+  }
+}
+
+setInterval(() => {
+  if (lastUpdated) {
+    const s = Math.max(0, Math.round((Date.now() - lastUpdated.getTime()) / 1000));
+    $("updated").textContent = "updated " + s + "s ago · " + lastUpdated.toLocaleTimeString();
+  }
+}, 1000);
+
+$("wallet-form").addEventListener("submit", ev => {
+  ev.preventDefault();
+  const v = $("wallet-input").value.trim();
+  if (v) { currentWallet = v; tick(); }
+});
+
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>
