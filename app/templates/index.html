@@ -22,7 +22,12 @@
     display: flex; align-items: center; gap: .5rem;
   }
   .lbl { font-size: .68rem; letter-spacing: .08em; text-transform: uppercase; color: #7d8aa0; }
-  .val { font-size: 1.35rem; font-weight: 650; color: #f1f5f9; line-height: 1.25; }
+  .val { font-size: 1.12rem; font-weight: 650; color: #f1f5f9; line-height: 1.25; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  @media (min-width: 640px) { .val { font-size: 1.35rem; } }
+  .amt { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .nav-tab { display: inline-flex; align-items: center; border-radius: 9999px; border: 1px solid #334155; padding: .45rem 1rem; font-size: .85rem; font-weight: 600; color: #cbd5e1; background: rgba(30,41,59,.5); transition: background-color .3s ease, color .3s ease, border-color .3s ease; }
+  .nav-tab:hover { border-color: #475569; color: #f1f5f9; }
+  .nav-tab.active { background: rgba(8,145,178,.85); border-color: #22d3ee; color: #fff; }
   .sub { font-size: .8rem; color: #94a3b8; }
   @keyframes pulse-dot { 0%,100% { opacity: 1; transform: scale(1);} 50% { opacity: .45; transform: scale(.8);} }
   .pulse { animation: pulse-dot 1.6s ease-in-out infinite; }
@@ -66,6 +71,12 @@
     </div>
   </header>
 
+  <!-- Nav tabs -->
+  <nav class="flex gap-2 mb-6">
+    <a href="/" class="nav-tab active">Monitor</a>
+    <a href="/stats" class="nav-tab">Network Stats</a>
+  </nav>
+
   <!-- Cards grid -->
   <main class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
 
@@ -73,9 +84,9 @@
     <section class="card fade-up">
       <h2>⛓ Chain <span id="chain-name" class="normal-case tracking-normal text-slate-500 mono text-[11px]"></span></h2>
       <div class="grid grid-cols-3 gap-3">
-        <div><div class="lbl">Head</div><div class="val mono" id="chain-head">—</div></div>
-        <div><div class="lbl">Finalized</div><div class="val mono" id="chain-fin">—</div></div>
-        <div><div class="lbl">Fin. lag</div><div class="val mono" id="chain-lag">—</div></div>
+        <div class="min-w-0"><div class="lbl">Head</div><div class="val mono" id="chain-head">—</div></div>
+        <div class="min-w-0"><div class="lbl">Finalized</div><div class="val mono" id="chain-fin">—</div></div>
+        <div class="min-w-0"><div class="lbl">Fin. lag</div><div class="val mono" id="chain-lag">—</div></div>
       </div>
       <p class="sub mt-3" id="chain-conn">—</p>
     </section>
@@ -85,9 +96,9 @@
       <h2>👛 Watched wallet</h2>
       <p class="mono text-[11px] text-slate-400 break-all" id="wallet-addr">—</p>
       <div class="grid grid-cols-3 gap-3 mt-3">
-        <div><div class="lbl">Free</div><div class="val mono" id="wallet-free">—</div></div>
-        <div><div class="lbl">Reserved</div><div class="val mono" id="wallet-reserved">—</div></div>
-        <div><div class="lbl">Total</div><div class="val mono" id="wallet-total">—</div></div>
+        <div class="min-w-0"><div class="lbl">Free</div><div class="val mono" id="wallet-free">—</div></div>
+        <div class="min-w-0"><div class="lbl">Reserved</div><div class="val mono" id="wallet-reserved">—</div></div>
+        <div class="min-w-0"><div class="lbl">Total</div><div class="val mono" id="wallet-total">—</div></div>
       </div>
       <form id="wallet-form" class="mt-4 flex gap-2">
         <input id="wallet-input" type="text" placeholder="SS58 address to watch…"
@@ -104,10 +115,10 @@
         <span class="sub mono" id="faucet-status">—</span>
       </div>
       <div class="grid grid-cols-2 gap-x-3 gap-y-2 mt-3 text-sm">
-        <div><div class="lbl">Balance</div><div class="mono text-slate-100" id="faucet-balance">—</div></div>
-        <div><div class="lbl">Latency</div><div class="mono text-slate-100" id="faucet-latency">—</div></div>
-        <div><div class="lbl">Indexer lag</div><div class="mono text-slate-100" id="faucet-lag">—</div></div>
-        <div><div class="lbl">Signer</div><div class="mono text-slate-100" id="faucet-signer">—</div></div>
+        <div class="min-w-0"><div class="lbl">Balance</div><div class="mono amt text-slate-100" id="faucet-balance">—</div></div>
+        <div class="min-w-0"><div class="lbl">Latency</div><div class="mono text-slate-100" id="faucet-latency">—</div></div>
+        <div class="min-w-0"><div class="lbl">Indexer lag</div><div class="mono text-slate-100" id="faucet-lag">—</div></div>
+        <div class="min-w-0"><div class="lbl">Signer</div><div class="mono text-slate-100" id="faucet-signer">—</div></div>
       </div>
       <p class="sub mt-3 mono text-[11px]" id="faucet-heads">—</p>
     </section>
@@ -117,9 +128,9 @@
       <h2>🌐 Gateway</h2>
       <div class="val" id="gateway-name">—</div>
       <div class="grid grid-cols-3 gap-3 mt-3">
-        <div><div class="lbl">Version</div><div class="mono text-slate-100" id="gateway-version">—</div></div>
-        <div><div class="lbl">Latency</div><div class="mono text-slate-100" id="gateway-latency">—</div></div>
-        <div><div class="lbl">HTTP</div><div class="mono text-slate-100" id="gateway-http">—</div></div>
+        <div class="min-w-0"><div class="lbl">Version</div><div class="mono amt text-slate-100" id="gateway-version">—</div></div>
+        <div class="min-w-0"><div class="lbl">Latency</div><div class="mono text-slate-100" id="gateway-latency">—</div></div>
+        <div class="min-w-0"><div class="lbl">HTTP</div><div class="mono text-slate-100" id="gateway-http">—</div></div>
       </div>
       <p class="sub mt-3 mono text-[11px] break-all">gateway.testnet.flop.network</p>
     </section>
@@ -251,7 +262,9 @@ async function tick() {
     const qs = currentWallet ? "?wallet=" + encodeURIComponent(currentWallet) : "";
     const r = await fetch("/api/status" + qs, { cache: "no-store" });
     if (!r.ok) throw new Error("HTTP " + r.status);
-    render(await r.json());
+    const data = await r.json();
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(data)); } catch (e) {}
+    render(data);
   } catch (e) {
     setStatus("Down");
     $("updated").textContent = "API unreachable: " + e.message;
@@ -270,6 +283,14 @@ $("wallet-form").addEventListener("submit", ev => {
   const v = $("wallet-input").value.trim();
   if (v) { currentWallet = v; tick(); }
 });
+
+// Instant seed: paint the last saved snapshot immediately (if any) so the
+// first screen never sits on "Connecting…" while fresh data loads.
+const CACHE_KEY = "flop-monitor-snapshot";
+try {
+  const cached = localStorage.getItem(CACHE_KEY);
+  if (cached) render(JSON.parse(cached));
+} catch (e) {}
 
 tick();
 setInterval(tick, 5000);

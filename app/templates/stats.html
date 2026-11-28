@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FLOP Network Stats</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  html { color-scheme: dark; }
+  body { background: #070b14; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .card {
+    background: linear-gradient(180deg, rgba(30,41,59,.55), rgba(15,23,42,.65));
+    border: 1px solid rgba(51,65,85,.8);
+    border-radius: 1rem;
+    padding: 1.1rem 1.25rem;
+  }
+  .card h2 {
+    font-size: .72rem; letter-spacing: .14em; text-transform: uppercase;
+    color: #94a3b8; font-weight: 600; margin-bottom: .8rem;
+    display: flex; align-items: center; gap: .5rem;
+  }
+  .lbl { font-size: .68rem; letter-spacing: .08em; text-transform: uppercase; color: #7d8aa0; }
+  .val { font-size: 1.12rem; font-weight: 650; color: #f1f5f9; line-height: 1.25; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  @media (min-width: 640px) { .val { font-size: 1.35rem; } }
+  .big { font-size: 1.7rem; font-weight: 700; color: #f8fafc; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  @media (min-width: 640px) { .big { font-size: 2.1rem; } }
+  .amt { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .sub { font-size: .8rem; color: #94a3b8; }
+  .nav-tab { display: inline-flex; align-items: center; border-radius: 9999px; border: 1px solid #334155; padding: .45rem 1rem; font-size: .85rem; font-weight: 600; color: #cbd5e1; background: rgba(30,41,59,.5); transition: background-color .3s ease, color .3s ease, border-color .3s ease; }
+  .nav-tab:hover { border-color: #475569; color: #f1f5f9; }
+  .nav-tab.active { background: rgba(8,145,178,.85); border-color: #22d3ee; color: #fff; }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(6px);} to { opacity: 1; transform: translateY(0);} }
+  .fade-up { animation: fadeUp .45s ease both; }
+  .bar-track { height: .6rem; border-radius: 9999px; background: rgba(51,65,85,.7); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 9999px; background: linear-gradient(90deg, #22d3ee, #818cf8); transition: width .6s ease; }
+  .scroll-thin::-webkit-scrollbar { width: 6px; }
+  .scroll-thin::-webkit-scrollbar-thumb { background: #334155; border-radius: 3px; }
+</style>
+</head>
+<body class="min-h-screen text-slate-200 antialiased overflow-x-hidden">
+<div class="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8 py-5 sm:py-7">
+
+  <!-- Header -->
+  <header class="flex flex-wrap items-center gap-3 sm:gap-4 mb-6">
+    <svg viewBox="0 0 64 64" class="w-11 h-11 shrink-0" aria-hidden="true">
+      <defs>
+        <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#22d3ee"/><stop offset="1" stop-color="#818cf8"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="#0b1120" stroke="#1e293b"/>
+      <path d="M20 46 V18 h24 v6.5 H27.5 v5.5 H42 v6.5 H27.5 V46 Z" fill="url(#lg)"/>
+      <circle cx="47" cy="45" r="4" fill="#22d3ee"/>
+    </svg>
+    <div class="min-w-0 flex-1">
+      <h1 class="text-xl sm:text-2xl font-bold text-slate-50 leading-tight">FLOP Network Stats</h1>
+      <p class="text-xs sm:text-sm text-slate-400 truncate">Who is working on FLOP · <span class="mono" id="chain-line">—</span></p>
+    </div>
+    <span id="updated" class="text-[11px] text-slate-500 mono">—</span>
+  </header>
+
+  <!-- Nav tabs -->
+  <nav class="flex gap-2 mb-6">
+    <a href="/" class="nav-tab">Monitor</a>
+    <a href="/stats" class="nav-tab active">Network Stats</a>
+  </nav>
+
+  <main class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-5">
+
+    <!-- Total accounts -->
+    <section class="card fade-up">
+      <h2>👥 Total accounts</h2>
+      <div class="big mono" id="accounts-total">—</div>
+      <p class="sub mt-2" id="accounts-note">Every account stored on-chain (<span class="mono">System.Account</span>).</p>
+    </section>
+
+    <!-- Total issuance -->
+    <section class="card fade-up">
+      <h2>🪙 Total issuance</h2>
+      <div class="big mono" id="issuance">—</div>
+      <p class="sub mt-2">Total FLOP supply issued on the testnet (<span class="mono">Balances.TotalIssuance</span>).</p>
+    </section>
+
+    <!-- Compute channels -->
+    <section class="card fade-up">
+      <h2>🧮 Compute channels</h2>
+      <div class="big mono" id="channels-total">—</div>
+      <div class="grid grid-cols-2 gap-3 mt-3">
+        <div class="min-w-0"><div class="lbl">Active (sample)</div><div class="val mono" id="channels-active">—</div></div>
+        <div class="min-w-0"><div class="lbl">Sample size</div><div class="val mono" id="channels-sample">—</div></div>
+      </div>
+      <p class="sub mt-2">Total counted from all on-chain channel keys. “Active” = Open + PendingAck in the latest channel sample.</p>
+    </section>
+
+    <!-- Unique miners -->
+    <section class="card fade-up">
+      <h2>⛏ Unique miners</h2>
+      <div class="big mono" id="miners">—</div>
+      <p class="sub mt-2" id="miners-note">Distinct miner addresses in the latest channel sample.</p>
+    </section>
+
+    <!-- Unique agents -->
+    <section class="card fade-up">
+      <h2>🤖 Unique agents</h2>
+      <div class="big mono" id="agents">—</div>
+      <p class="sub mt-2" id="agents-note">Distinct agent addresses in the latest channel sample.</p>
+    </section>
+
+    <!-- Gateway -->
+    <section class="card fade-up">
+      <h2>🌐 Gateway</h2>
+      <div class="flex items-baseline gap-3 flex-wrap">
+        <div class="val" id="gateway-status">—</div>
+        <span class="sub mono" id="gateway-network">—</span>
+      </div>
+      <div class="grid grid-cols-3 gap-3 mt-3">
+        <div class="min-w-0"><div class="lbl">Version</div><div class="mono amt text-slate-100" id="gateway-version">—</div></div>
+        <div class="min-w-0"><div class="lbl">Uptime</div><div class="mono amt text-slate-100" id="gateway-uptime">—</div></div>
+        <div class="min-w-0"><div class="lbl">Dependencies</div><div class="mono text-slate-100" id="gateway-deps">—</div></div>
+      </div>
+    </section>
+
+    <!-- Models served -->
+    <section class="card fade-up md:col-span-2">
+      <h2>🧠 Models served
+        <span class="ml-auto mono text-[11px] normal-case tracking-normal text-slate-500" id="models-meta"></span>
+      </h2>
+      <div class="grid grid-cols-2 gap-3 mb-3">
+        <div class="min-w-0"><div class="lbl">Models</div><div class="val mono" id="models-count">—</div></div>
+        <div class="min-w-0"><div class="lbl">Total capacity</div><div class="val mono" id="models-tpm">—</div></div>
+      </div>
+      <ul id="models-list" class="divide-y divide-slate-700/50 max-h-80 overflow-y-auto scroll-thin pr-1">
+        <li class="py-2 text-slate-500 text-sm">Loading…</li>
+      </ul>
+    </section>
+
+    <!-- Faucet economy -->
+    <section class="card fade-up">
+      <h2>🚰 Faucet economy</h2>
+      <div class="lbl">Faucet balance</div>
+      <div class="val mono" id="faucet-balance">—</div>
+      <div class="mt-4">
+        <div class="flex items-baseline justify-between gap-2 flex-wrap">
+          <div class="lbl">Daily cap used</div>
+          <div class="mono text-sm text-slate-100" id="faucet-cap-pct">—</div>
+        </div>
+        <div class="bar-track mt-2"><div class="bar-fill" id="faucet-cap-bar" style="width:0%"></div></div>
+        <p class="sub mono text-[11px] mt-2" id="faucet-cap-detail">—</p>
+        <p class="sub mt-1" id="faucet-next">—</p>
+      </div>
+      <div class="grid grid-cols-3 gap-3 mt-4">
+        <div class="min-w-0"><div class="lbl">Anonymous</div><div class="mono amt text-slate-100" id="grant-anon">—</div></div>
+        <div class="min-w-0"><div class="lbl">Linked</div><div class="mono amt text-slate-100" id="grant-linked">—</div></div>
+        <div class="min-w-0"><div class="lbl">Agent</div><div class="mono amt text-slate-100" id="grant-agent">—</div></div>
+      </div>
+      <p class="sub mt-2">Grant sizes per claim (FLOP).</p>
+    </section>
+  </main>
+
+  <footer class="mt-6 text-center text-[11px] text-slate-600">
+    Auto-refresh every 30 s · Stats are cached server-side (refreshed at most every ~2 min) · Data: Substrate RPC, gateway /v1/models + /health, faucet /limits · FLOP Testnet Monitor
+  </footer>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => (n === null || n === undefined || n === "") ? "—" : Number(n).toLocaleString("en-US");
+const fmtFlop = v => (v === null || v === undefined || v === "") ? "—" : fmt(Math.floor(Number(v)));
+let lastUpdated = null;
+
+function fmtUptime(sec) {
+  if (sec === null || sec === undefined) return "—";
+  sec = Math.floor(Number(sec));
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d) return d + "d " + h + "h";
+  if (h) return h + "h " + m + "m";
+  if (m) return m + "m";
+  return sec + "s";
+}
+
+function render(d) {
+  if (d.updated_at) lastUpdated = new Date(d.updated_at);
+
+  const ch = d.chain || {};
+  $("chain-line").textContent = (ch.head != null)
+    ? `head ${fmt(ch.head)} · finalized ${fmt(ch.finalized)}` : "—";
+
+  const acc = d.accounts || {};
+  $("accounts-total").textContent = fmt(acc.total);
+  $("accounts-note").innerHTML = acc.partial
+    ? 'Counting hit its time budget — this is a <span class="text-amber-300">lower bound</span> so far (<span class="mono">System.Account</span>).'
+    : 'Every account stored on-chain (<span class="mono">System.Account</span>).';
+
+  const iss = d.issuance || {};
+  $("issuance").textContent = iss.formatted != null ? iss.formatted + " " + (iss.symbol || "FLOP") : "—";
+
+  const chans = d.channels || {};
+  $("channels-total").textContent = fmt(chans.total);
+  $("channels-active").textContent = fmt(chans.active_sample);
+  $("channels-sample").textContent = fmt(chans.sample_size);
+  const sampleNote = `from latest ${fmt(chans.sample_size)}-channel sample`;
+  $("miners").textContent = fmt(chans.unique_miners_sample);
+  $("agents").textContent = fmt(chans.unique_agents_sample);
+  $("miners-note").textContent = "Distinct miner addresses " + sampleNote + ".";
+  $("agents-note").textContent = "Distinct agent addresses " + sampleNote + ".";
+
+  const g = d.gateway || {};
+  $("gateway-status").textContent = g.status ? g.status[0].toUpperCase() + g.status.slice(1) : "—";
+  $("gateway-network").textContent = g.network_status ? "network: " + g.network_status : "";
+  $("gateway-version").textContent = g.version ? "v" + g.version : "—";
+  $("gateway-uptime").textContent = fmtUptime(g.uptime_seconds);
+  $("gateway-deps").textContent = g.dependencies_ok === true ? "All OK" : (g.dependencies_ok === false ? "Issues" : "—");
+
+  const mo = d.models || {};
+  $("models-count").textContent = fmt(mo.count);
+  $("models-tpm").textContent = mo.total_capacity_tpm != null ? fmt(mo.total_capacity_tpm) + " TPM" : "—";
+  $("models-meta").textContent = mo.count != null ? `${fmt(mo.count)} models · capacity from gateway /v1/models` : "";
+  const items = mo.items || [];
+  $("models-list").innerHTML = items.length ? items.map(m => `
+    <li class="py-2 flex items-baseline gap-3 flex-wrap">
+      <span class="text-slate-100 font-medium text-sm min-w-0 break-words">${m.name || "—"}</span>
+      <span class="mono text-[11px] text-slate-500">${m.id || ""}</span>
+      <span class="ml-auto mono text-[12px] text-slate-300 shrink-0">${m.context_length != null ? fmt(m.context_length) + " ctx" : ""}${m.capacity_tpm != null ? " · " + fmt(m.capacity_tpm) + " TPM" : ""}</span>
+    </li>`).join("")
+    : '<li class="py-2 text-slate-500 text-sm">No model data yet.</li>';
+
+  const fe = d.faucet_economy || {};
+  $("faucet-balance").textContent = fe.balance_formatted != null ? fe.balance_formatted + " FLOP" : "—";
+  const cap = fe.daily_cap || {};
+  const pct = cap.percent_used;
+  $("faucet-cap-pct").textContent = pct != null ? pct + "%" : "—";
+  $("faucet-cap-bar").style.width = (pct != null ? Math.min(100, Math.max(0, pct)) : 0) + "%";
+  $("faucet-cap-detail").textContent =
+    (cap.used != null ? fmtFlop(cap.used) : "—") + " / " + (cap.limit != null ? fmtFlop(cap.limit) : "—") +
+    " FLOP used · " + (cap.remaining != null ? fmtFlop(cap.remaining) : "—") + " remaining";
+  $("faucet-next").textContent = cap.next_free_at
+    ? "Next capacity frees at " + new Date(cap.next_free_at).toLocaleString() : "";
+  const gr = fe.grants || {};
+  $("grant-anon").textContent = gr.anonymous != null ? fmt(gr.anonymous) : "—";
+  $("grant-linked").textContent = gr.linked != null ? fmt(gr.linked) : "—";
+  $("grant-agent").textContent = gr.agent != null ? fmt(gr.agent) : "—";
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/stats", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const data = await r.json();
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify(data)); } catch (e) {}
+    render(data);
+  } catch (e) {
+    $("updated").textContent = "API unreachable: " + e.message;
+  }
+}
+
+setInterval(() => {
+  if (lastUpdated) {
+    const s = Math.max(0, Math.round((Date.now() - lastUpdated.getTime()) / 1000));
+    $("updated").textContent = "stats updated " + s + "s ago · " + lastUpdated.toLocaleTimeString();
+  }
+}, 1000);
+
+// Instant seed from the last saved stats snapshot (own cache key).
+const CACHE_KEY = "flop-stats-snapshot";
+try {
+  const cached = localStorage.getItem(CACHE_KEY);
+  if (cached) render(JSON.parse(cached));
+} catch (e) {}
+
+tick();
+setInterval(tick, 30000);
+</script>
+</body>
+</html>

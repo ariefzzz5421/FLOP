@@ -26,6 +26,25 @@ The page auto-refreshes every **5 seconds** from the backend's cached snapshot
 - **Faucet health** — `GET https://faucet.flop.network/health`
 - **Gateway** — `GET https://gateway.testnet.flop.network`
 
+## Network stats page
+
+A second page at [`/stats`](http://127.0.0.1:8050/stats) (backed by
+`GET /api/stats`) shows network-wide numbers: how many accounts exist
+on-chain (counted from `System.Account` storage keys — if the count hits
+its time budget, a flagged *partial* lower bound is shown), total FLOP
+issuance, the total number of compute channels plus active / unique-miner /
+unique-agent counts from the latest channel sample, the gateway's served
+models and their total capacity (TPM, from `/v1/models`), gateway health
+(`/health`), and the faucet economy (balance and daily-cap usage from
+`/limits`, including grant sizes). Stats collection is expensive, so it is
+cached server-side and refreshed at most every ~2 minutes.
+
+## Amount formatting
+
+Token amounts are displayed compactly: thousand separators and at most 4
+decimal places, e.g. `7.3078` and `78,003,676.8144`. The exact planck
+values remain available in the `*_raw` fields of the JSON APIs.
+
 ## Overall status logic
 
 - **Down** — chain unreachable **and** faucet **and** gateway failing.

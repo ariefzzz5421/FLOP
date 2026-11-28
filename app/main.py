@@ -23,7 +23,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 
 import httpx
@@ -56,7 +56,11 @@ MAX_EVENTS = 100
 
 BASE_DIR = Path(__file__).resolve().parent
 INDEX_HTML = BASE_DIR / "templates" / "index.html"
+STATS_HTML = BASE_DIR / "templates" / "stats.html"
 FAVICON_SVG = BASE_DIR / "static" / "favicon.svg"
+FAUCET_LIMITS_URL = os.environ.get(
+    "FLOP_FAUCET_LIMITS_URL", "https://faucet.flop.network/limits"
+)
 
 
 def now_iso() -> str:
@@ -68,9 +72,18 @@ def now_hms() -> str:
 
 
 def fmt_amount(raw: int, decimals: int) -> str:
-    """Format a planck integer as a plain decimal token string."""
-    q = Decimal(raw) / (Decimal(10) ** decimals)
-    s = format(q, "f")
+    """Format a planck integer as a compact, human-readable token string.
+
+    Thousand separators on the integer part, at most 4 decimal places
+    (round half-up), trailing zeros in the fraction trimmed:
+    "7.3078", "78,003,676.8144", "0". Exact planck values remain
+    available separately via the *_raw fields in the JSON payloads.
+    """
+    with localcontext() as ctx:
+        ctx.prec = 60  # headroom so quantize never overflows on huge supplies
+        q = Decimal(raw) / (Decimal(10) ** decimals)
+        q = q.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    s = format(q, ",f")
     if "." in s:
         s = s.rstrip("0").rstrip(".")
     return s or "0"
@@ -103,6 +116,42 @@ def jsonable(value, depth: int = 0):
 # --------------------------------------------------------------------------
 # Shared state
 # --------------------------------------------------------------------------
+
+
+def _empty_stats() -> dict:
+    """The /api/stats payload shape, before any stats collection ran."""
+    return {
+        "updated_at": None,
+        "chain": {"head": None, "finalized": None},
+        "accounts": {"total": None, "partial": False},
+        "issuance": {"formatted": None, "symbol": "FLOP"},
+        "channels": {
+            "total": None,
+            "active_sample": None,
+            "unique_miners_sample": None,
+            "unique_agents_sample": None,
+            "sample_size": 0,
+        },
+        "models": {"count": None, "total_capacity_tpm": None, "items": []},
+        "gateway": {
+            "status": None,
+            "version": None,
+            "uptime_seconds": None,
+            "dependencies_ok": None,
+            "network_status": None,
+        },
+        "faucet_economy": {
+            "balance_formatted": None,
+            "daily_cap": {
+                "limit": None,
+                "used": None,
+                "remaining": None,
+                "percent_used": None,
+                "next_free_at": None,
+            },
+            "grants": {"anonymous": None, "linked": None, "agent": None},
+        },
+    }
 
 
 class State:
@@ -149,6 +198,10 @@ class State:
         }
         # previous values used for change detection
         self.prev: dict = {}
+        # Network-stats snapshot (see collect_stats); refreshed lazily,
+        # at most every STATS_TTL seconds, never on the request hot path.
+        self.stats_snapshot: dict = _empty_stats()
+        self.stats_updated_monotonic: float = 0.0
 
     def add_event(self, category: str, message: str) -> None:
         self.events.appendleft(
@@ -240,6 +293,9 @@ CHAIN = ChainClient(RPC_URL)
 # Separate connection for the slow channels scan so it never blocks
 # head/balance calls on the main connection.
 CHANNELS_CHAIN = ChainClient(RPC_URL)
+# Separate connection again for network-stats key counting, which can
+# page through tens of thousands of storage keys.
+STATS_CHAIN = ChainClient(RPC_URL)
 
 
 def fetch_chain_and_balance(wallet: str) -> dict:
@@ -345,8 +401,91 @@ def scan_channels() -> dict:
 
 
 # --------------------------------------------------------------------------
+# Network-stats chain collection (key counting; sync, run via to_thread)
+# --------------------------------------------------------------------------
+
+STATS_ACCOUNTS_TIMEBOX = 25.0    # System.Account is huge; partial is OK
+STATS_CHANNELS_TIMEBOX = 30.0
+KEYS_PAGE_SIZE = 1000            # node-enforced maximum for getKeysPaged
+
+
+def _map_prefix(module: str, storage: str) -> str:
+    """Storage-map key prefix: twox128(module) ++ twox128(storage)."""
+    from substrateinterface.utils.hasher import xxh128
+
+    return "0x" + (xxh128(module.encode()) + xxh128(storage.encode())).hex()
+
+
+def _count_map_keys(s, module: str, storage: str, timebox: float):
+    """Count ALL keys of a storage map via state_getKeysPaged.
+
+    Keys only — no values are fetched or decoded. Returns
+    (count, partial): partial is True when the timebox cut the count
+    short, in which case count is a lower bound.
+    """
+    prefix = _map_prefix(module, storage)
+    count = 0
+    start = None
+    partial = False
+    deadline = time.time() + timebox
+    while True:
+        result = s.rpc_request(
+            "state_getKeysPaged", [prefix, KEYS_PAGE_SIZE, start]
+        )["result"]
+        count += len(result)
+        if len(result) < KEYS_PAGE_SIZE:
+            break
+        start = result[-1]
+        if time.time() > deadline:
+            partial = True
+            break
+    return count, partial
+
+
+def fetch_network_stats() -> dict:
+    """Account/channel key counts + total issuance (slow: tens of seconds)."""
+
+    def _fn(s):
+        accounts, accounts_partial = _count_map_keys(
+            s, "System", "Account", STATS_ACCOUNTS_TIMEBOX
+        )
+        channels_total, _ = _count_map_keys(
+            s, "ComputeChannel", "Channels", STATS_CHANNELS_TIMEBOX
+        )
+        iss = s.query("Balances", "TotalIssuance")
+        issuance_raw = (
+            int(iss.value)
+            if iss is not None and iss.value is not None
+            else None
+        )
+        return {
+            "accounts": accounts,
+            "accounts_partial": accounts_partial,
+            "channels_total": channels_total,
+            "issuance_raw": issuance_raw,
+        }
+
+    return STATS_CHAIN.call(_fn)
+
+
+# --------------------------------------------------------------------------
 # Services collection (async httpx)
 # --------------------------------------------------------------------------
+
+
+def _http_proxy() -> str | None:
+    # Proxy handling: pass an explicit proxy URL from the environment (if
+    # any) with trust_env=False. Some environments export a no_proxy list
+    # that httpx's env parsing chokes on, and ambient proxy settings must
+    # not silently break collection; with no proxy env this is a direct
+    # connection, as expected on a normal machine.
+    return (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+        or None
+    )
 
 
 async def fetch_faucet(client: httpx.AsyncClient) -> dict:
@@ -462,18 +601,8 @@ async def collect_main_cycle() -> None:
     except Exception as exc:
         chain_error = f"{type(exc).__name__}: {exc}"
 
-    # Proxy handling: pass an explicit proxy URL from the environment (if
-    # any) with trust_env=False. Some environments export a no_proxy list
-    # that httpx's env parsing chokes on, and ambient proxy settings must
-    # not silently break collection; with no proxy env this is a direct
-    # connection, as expected on a normal machine.
-    proxy = (
-        os.environ.get("HTTPS_PROXY")
-        or os.environ.get("https_proxy")
-        or os.environ.get("HTTP_PROXY")
-        or os.environ.get("http_proxy")
-        or None
-    )
+    # Proxy handling: see _http_proxy().
+    proxy = _http_proxy()
     async with httpx.AsyncClient(
         timeout=HTTP_TIMEOUT, trust_env=False, proxy=proxy
     ) as client:
@@ -660,6 +789,251 @@ async def channels_loop() -> None:
 
 
 # --------------------------------------------------------------------------
+# Network stats collection (/api/stats)
+# --------------------------------------------------------------------------
+# Stats are expensive (a full System.Account key count alone can take
+# ~25 s), so they live in their own cached snapshot, refreshed at most
+# every STATS_TTL seconds and never synchronously on the request path
+# beyond a short bounded wait.
+
+STATS_TTL = 120.0
+STATS_HTTP_TIMEOUT = 15.0
+_stats_task: asyncio.Task | None = None
+
+
+def _swallow_task_exception(task: asyncio.Task) -> None:
+    """Retrieve a background task's exception so asyncio doesn't log it
+    as 'never retrieved'."""
+    if not task.cancelled():
+        task.exception()
+
+
+async def fetch_gateway_models(client: httpx.AsyncClient) -> dict:
+    try:
+        resp = await client.get(GATEWAY_URL.rstrip("/") + "/v1/models")
+        body = resp.json()
+        items = []
+        total_tpm = 0
+        for m in body.get("data", []) or []:
+            if not isinstance(m, dict):
+                continue
+            tpm = (m.get("x-flop") or {}).get("capacity_tpm")
+            if isinstance(tpm, (int, float)):
+                total_tpm += int(tpm)
+            items.append(
+                {
+                    "id": m.get("id"),
+                    "name": m.get("name") or m.get("id"),
+                    "context_length": m.get("context_length"),
+                    "capacity_tpm": tpm,
+                }
+            )
+        return {
+            "count": len(items),
+            "total_capacity_tpm": total_tpm,
+            "items": items,
+        }
+    except Exception:
+        return {"count": None, "total_capacity_tpm": None, "items": []}
+
+
+async def fetch_gateway_health(client: httpx.AsyncClient) -> dict:
+    try:
+        resp = await client.get(GATEWAY_URL.rstrip("/") + "/health")
+        body = resp.json()
+        deps = body.get("dependencies") or {}
+        deps_ok = (
+            all(bool((d or {}).get("ok")) for d in deps.values())
+            if deps
+            else None
+        )
+        return {
+            "status": body.get("status"),
+            "version": body.get("version"),
+            "uptime_seconds": body.get("uptime_seconds"),
+            "dependencies_ok": deps_ok,
+            "network_status": (body.get("network") or {}).get("status"),
+        }
+    except Exception:
+        return {
+            "status": None,
+            "version": None,
+            "uptime_seconds": None,
+            "dependencies_ok": None,
+            "network_status": None,
+        }
+
+
+def _flop_str_to_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+async def fetch_faucet_limits(client: httpx.AsyncClient) -> dict:
+    empty = {
+        "daily_cap": {
+            "limit": None,
+            "used": None,
+            "remaining": None,
+            "percent_used": None,
+            "next_free_at": None,
+        },
+        "grants": {"anonymous": None, "linked": None, "agent": None},
+    }
+    try:
+        resp = await client.get(FAUCET_LIMITS_URL)
+        body = resp.json()
+        f = body.get("faucet") or {}
+        cap = f.get("dailyCap") or {}
+        limit = _flop_str_to_float(cap.get("limitFlop"))
+        used = _flop_str_to_float(cap.get("usedFlop"))
+        percent_used = (
+            round(used / limit * 100, 1)
+            if limit and used is not None
+            else None
+        )
+        return {
+            "daily_cap": {
+                "limit": cap.get("limitFlop"),
+                "used": cap.get("usedFlop"),
+                "remaining": cap.get("remainingFlop"),
+                "percent_used": percent_used,
+                "next_free_at": cap.get("nextFreeAt"),
+            },
+            "grants": {
+                "anonymous": (f.get("anonymous") or {}).get("grantFlop"),
+                "linked": (f.get("linked") or {}).get("baseFlop"),
+                "agent": (f.get("agent") or {}).get("grantFlop"),
+            },
+        }
+    except Exception:
+        return empty
+
+
+async def collect_stats() -> None:
+    """One full network-stats collection pass; updates STATE.stats_snapshot.
+
+    Sections fail independently: a section that fails keeps its previous
+    values rather than blanking the page.
+    """
+    old = STATE.stats_snapshot
+    stats = copy.deepcopy(old)
+
+    # --- chain-derived numbers (slow; own connection, own thread) ---
+    try:
+        chain_part = await asyncio.to_thread(fetch_network_stats)
+    except Exception:
+        chain_part = None
+    if chain_part is not None:
+        stats["accounts"] = {
+            "total": chain_part["accounts"],
+            "partial": chain_part["accounts_partial"],
+        }
+        stats["channels"]["total"] = chain_part["channels_total"]
+        if chain_part["issuance_raw"] is not None:
+            stats["issuance"] = {
+                "formatted": fmt_amount(
+                    chain_part["issuance_raw"], STATS_CHAIN.decimals
+                ),
+                "symbol": STATS_CHAIN.symbol,
+            }
+
+    # --- public HTTP APIs ---
+    async with httpx.AsyncClient(
+        timeout=STATS_HTTP_TIMEOUT, trust_env=False, proxy=_http_proxy()
+    ) as client:
+        models, gw_health, limits = await asyncio.gather(
+            fetch_gateway_models(client),
+            fetch_gateway_health(client),
+            fetch_faucet_limits(client),
+        )
+    if models.get("count") is not None:
+        stats["models"] = models
+    if gw_health.get("status") is not None:
+        stats["gateway"] = gw_health
+    if limits["daily_cap"].get("limit") is not None:
+        stats["faucet_economy"]["daily_cap"] = limits["daily_cap"]
+        stats["faucet_economy"]["grants"] = limits["grants"]
+
+    # --- faucet balance: from the main snapshot's /health fetch ---
+    faucet_balance = (STATE.snapshot.get("services") or {}).get(
+        "faucet", {}
+    ).get("balance")
+    if faucet_balance is None:
+        try:
+            async with httpx.AsyncClient(
+                timeout=HTTP_TIMEOUT, trust_env=False, proxy=_http_proxy()
+            ) as client:
+                faucet_balance = (await fetch_faucet(client)).get("balance")
+        except Exception:
+            faucet_balance = None
+    if faucet_balance is not None:
+        stats["faucet_economy"]["balance_formatted"] = faucet_balance
+
+    # --- sample-based channel stats from the latest capped scan ---
+    entries = STATE.snapshot.get("channels") or []
+    if entries:
+        stats["channels"]["active_sample"] = sum(
+            1 for e in entries if e.get("state") in ("Open", "PendingAck")
+        )
+        stats["channels"]["unique_miners_sample"] = len(
+            {e.get("miner") for e in entries if e.get("miner")}
+        )
+        stats["channels"]["unique_agents_sample"] = len(
+            {e.get("agent") for e in entries if e.get("agent")}
+        )
+        stats["channels"]["sample_size"] = len(entries)
+
+    # --- chain head/finalized, reused from the main snapshot ---
+    chain = STATE.snapshot.get("chain") or {}
+    stats["chain"] = {
+        "head": chain.get("head"),
+        "finalized": chain.get("finalized"),
+    }
+
+    stats["updated_at"] = now_iso()
+    STATE.stats_snapshot = stats
+    STATE.stats_updated_monotonic = time.monotonic()
+
+
+async def _refresh_stats_if_stale(max_wait: float = 0.0) -> None:
+    """Start a stats refresh if the cache is older than STATS_TTL.
+
+    With max_wait > 0, waits up to that long for the refresh to finish;
+    either way the caller then serves whatever cache exists.
+    """
+    global _stats_task
+    fresh = (
+        STATE.stats_snapshot.get("updated_at") is not None
+        and (time.monotonic() - STATE.stats_updated_monotonic) < STATS_TTL
+    )
+    if fresh:
+        return
+    if _stats_task is None or _stats_task.done():
+        _stats_task = asyncio.create_task(collect_stats())
+        _stats_task.add_done_callback(_swallow_task_exception)
+    if max_wait > 0:
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(_stats_task), timeout=max_wait
+            )
+        except Exception:
+            pass
+
+
+async def stats_loop() -> None:
+    """Local-mode background refresher (serverless uses the lazy path)."""
+    while True:
+        try:
+            await _refresh_stats_if_stale()
+        except Exception:
+            pass
+        await asyncio.sleep(30)
+
+
+# --------------------------------------------------------------------------
 # FastAPI app
 # --------------------------------------------------------------------------
 
@@ -667,39 +1041,45 @@ app = FastAPI(title="FLOP Testnet Monitor", docs_url=None, redoc_url=None)
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
 # Cold-start resilience (serverless)
 # --------------------------------------------------------------------------
 # On a long-lived local process the background collectors fill the snapshot
 # within seconds of startup. On serverless (Vercel) there is no guarantee a
 # background task ever runs before the first request, so if no collection
-# cycle has completed on this instance yet, /api/status performs ONE bounded
-# synchronous collection pass (chain + services; the slow channels scan
-# stays lazy) before responding. Warm instances skip this entirely.
+# cycle has completed on this instance yet, /api/status kicks one off as a
+# background task and waits for it for at most COLD_START_WAIT seconds. If
+# it isn't done by then the request returns the current (possibly partial)
+# snapshot anyway — the task keeps running, so the next poll is warm. A
+# request therefore never blocks longer than ~7 seconds in total.
 
-COLD_START_TIMEOUT = 25.0
-_cold_start_lock = asyncio.Lock()
+COLD_START_WAIT = 6.0
+REQUEST_BUDGET = 7.0
+_cold_start_task: asyncio.Task | None = None
 
 
 async def _ensure_first_collection() -> None:
+    global _cold_start_task
     if STATE.snapshot.get("updated_at") is not None:
         return
-    async with _cold_start_lock:
-        if STATE.snapshot.get("updated_at") is not None:
-            return
-        try:
-            await asyncio.wait_for(
-                collect_main_cycle(), timeout=COLD_START_TIMEOUT
-            )
-        except Exception:
-            # Timed out or failed: respond with whatever snapshot exists
-            # rather than hanging the request; the next request retries.
-            pass
+    if _cold_start_task is None or _cold_start_task.done():
+        _cold_start_task = asyncio.create_task(collect_main_cycle())
+        _cold_start_task.add_done_callback(_swallow_task_exception)
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(_cold_start_task), timeout=COLD_START_WAIT
+        )
+    except Exception:
+        # Timed out or failed: respond with whatever snapshot exists
+        # rather than hanging the request; the next request retries.
+        pass
 
 
 @app.on_event("startup")
 async def _startup() -> None:
     asyncio.create_task(collector_loop())
     asyncio.create_task(channels_loop())
+    asyncio.create_task(stats_loop())
 
 
 @app.get("/")
@@ -712,8 +1092,29 @@ async def favicon():
     return FileResponse(FAVICON_SVG, media_type="image/svg+xml")
 
 
+@app.get("/stats")
+async def stats_page():
+    return FileResponse(STATS_HTML, media_type="text/html")
+
+
+@app.get("/api/stats")
+async def stats_api():
+    # Refresh only if the cache is older than STATS_TTL, and never wait
+    # longer than ~10 s for it — otherwise serve the cache as-is.
+    await _refresh_stats_if_stale(max_wait=10.0)
+    return JSONResponse(
+        copy.deepcopy(STATE.stats_snapshot),
+        headers={
+            "Cache-Control": (
+                "public, s-maxage=30, stale-while-revalidate=60"
+            )
+        },
+    )
+
+
 @app.get("/api/status")
 async def status(wallet: str | None = Query(default=None)):
+    started = time.monotonic()
     await _ensure_first_collection()
     if wallet and wallet != STATE.wallet_address:
         STATE.wallet_address = wallet
@@ -725,10 +1126,12 @@ async def status(wallet: str | None = Query(default=None)):
         STATE.add_event("wallet", f"Watched wallet changed to {wallet}")
         STATE.publish_events()
         # Fetch the new wallet's balance promptly instead of waiting
-        # for the next collector cycle.
+        # for the next collector cycle, within the request budget.
         try:
+            remaining = REQUEST_BUDGET - (time.monotonic() - started)
             bal = await asyncio.wait_for(
-                asyncio.to_thread(fetch_balance, wallet), timeout=12
+                asyncio.to_thread(fetch_balance, wallet),
+                timeout=max(0.5, min(5.0, remaining)),
             )
             dec = CHAIN.decimals
             free, reserved = bal["free"], bal["reserved"]
@@ -747,4 +1150,9 @@ async def status(wallet: str | None = Query(default=None)):
                 )
         except Exception:
             pass  # next collector cycle will fill it in
-    return JSONResponse(copy.deepcopy(STATE.snapshot))
+    return JSONResponse(
+        copy.deepcopy(STATE.snapshot),
+        headers={
+            "Cache-Control": "public, s-maxage=5, stale-while-revalidate=25"
+        },
+    )
