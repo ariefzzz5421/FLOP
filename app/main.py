@@ -666,6 +666,36 @@ async def channels_loop() -> None:
 app = FastAPI(title="FLOP Testnet Monitor", docs_url=None, redoc_url=None)
 
 
+# --------------------------------------------------------------------------
+# Cold-start resilience (serverless)
+# --------------------------------------------------------------------------
+# On a long-lived local process the background collectors fill the snapshot
+# within seconds of startup. On serverless (Vercel) there is no guarantee a
+# background task ever runs before the first request, so if no collection
+# cycle has completed on this instance yet, /api/status performs ONE bounded
+# synchronous collection pass (chain + services; the slow channels scan
+# stays lazy) before responding. Warm instances skip this entirely.
+
+COLD_START_TIMEOUT = 25.0
+_cold_start_lock = asyncio.Lock()
+
+
+async def _ensure_first_collection() -> None:
+    if STATE.snapshot.get("updated_at") is not None:
+        return
+    async with _cold_start_lock:
+        if STATE.snapshot.get("updated_at") is not None:
+            return
+        try:
+            await asyncio.wait_for(
+                collect_main_cycle(), timeout=COLD_START_TIMEOUT
+            )
+        except Exception:
+            # Timed out or failed: respond with whatever snapshot exists
+            # rather than hanging the request; the next request retries.
+            pass
+
+
 @app.on_event("startup")
 async def _startup() -> None:
     asyncio.create_task(collector_loop())
@@ -684,6 +714,7 @@ async def favicon():
 
 @app.get("/api/status")
 async def status(wallet: str | None = Query(default=None)):
+    await _ensure_first_collection()
     if wallet and wallet != STATE.wallet_address:
         STATE.wallet_address = wallet
         STATE.snapshot["wallet"] = {

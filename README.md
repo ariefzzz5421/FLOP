@@ -60,6 +60,32 @@ python3 -m venv .venv
 Then open <http://127.0.0.1:8050>. The JSON snapshot is at
 <http://127.0.0.1:8050/api/status>.
 
+## Deploy on Vercel
+
+The repo is Vercel-ready — no build step or configuration needed:
+
+1. In Vercel, **Add New → Project** and import this repository.
+2. Leave the framework preset / build settings at their defaults and deploy.
+   `vercel.json` rewrites all traffic to the Python serverless function in
+   `api/index.py`, which serves the same FastAPI app as the local run.
+3. **No environment variables are required.** `FLOP_WALLET` (and the other
+   `FLOP_*` variables below) can optionally be set in the project settings.
+
+Serverless caveats:
+
+- **First load can take a few seconds.** A cold instance has no collected
+  data yet, so the first `/api/status` request runs one collection pass
+  inline while it connects to the chain (bounded at ~25 s; the function
+  itself is capped at 60 s). After that, warm instances behave like the
+  local version.
+- **State is per-instance and in-memory**, exactly like locally — but a
+  serverless instance can be recycled at any time, which resets the event
+  log and cached snapshot.
+- **Compute channels refresh opportunistically.** The channels scan is
+  slow, so it stays a background/lazy refresh: on serverless it may show
+  as *stale* or still pending until an instance stays warm long enough to
+  complete a scan.
+
 ## Configuration
 
 | Env var | Default | Purpose |
@@ -79,5 +105,8 @@ app/
   main.py            FastAPI app + background collectors (chain, services, channels)
   templates/index.html   Single-page dashboard (Tailwind CDN)
   static/favicon.svg     FLOP logo / favicon
+api/
+  index.py           Vercel serverless entrypoint (exposes app.main:app)
+vercel.json          Vercel routing + function config
 requirements.txt
 ```
