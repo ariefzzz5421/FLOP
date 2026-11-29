@@ -122,15 +122,40 @@ def _empty_stats() -> dict:
     """The /api/stats payload shape, before any stats collection ran."""
     return {
         "updated_at": None,
-        "chain": {"head": None, "finalized": None},
-        "accounts": {"total": None, "partial": False},
+        "chain": {"head": None, "finalized": None, "finality_lag": None,
+                  "name": None},
+        "accounts": {
+            "total": None,
+            "partial": False,
+            "funded": None,
+            "free_sum_formatted": None,
+            "free_sum_raw": None,
+            "as_of": None,
+        },
+        "validators": {"count": None},
+        "runtime": {
+            "spec_name": None,
+            "spec_version": None,
+            "impl_name": None,
+            "impl_version": None,
+            "client_version": None,
+            "peers": None,
+            "is_syncing": None,
+        },
+        "block_pace": {
+            "avg_block_time_seconds": None,
+            "blocks_per_day": None,
+            "from_block": 1,
+        },
         "issuance": {"formatted": None, "symbol": "FLOP"},
         "channels": {
             "total": None,
+            "total_partial": False,
             "active_sample": None,
             "unique_miners_sample": None,
             "unique_agents_sample": None,
             "sample_size": 0,
+            "by_state_sample": {},
         },
         "models": {"count": None, "total_capacity_tpm": None, "items": []},
         "gateway": {
@@ -142,6 +167,7 @@ def _empty_stats() -> dict:
         },
         "faucet_economy": {
             "balance_formatted": None,
+            "status": None,
             "daily_cap": {
                 "limit": None,
                 "used": None,
@@ -202,6 +228,18 @@ class State:
         # at most every STATS_TTL seconds, never on the request hot path.
         self.stats_snapshot: dict = _empty_stats()
         self.stats_updated_monotonic: float = 0.0
+        # Resumable System.Account scan progress (see fetch_accounts_scan):
+        # cursor + accumulators for the in-progress pass, plus the last
+        # completed pass's payload, kept while a recount is running.
+        self.accounts_scan: dict = {
+            "cursor": None,
+            "count": 0,
+            "funded": 0,
+            "free_sum_raw": 0,
+            "done": False,
+            "completed_monotonic": 0.0,
+            "result": None,
+        }
 
     def add_event(self, category: str, message: str) -> None:
         self.events.appendleft(
@@ -404,8 +442,12 @@ def scan_channels() -> dict:
 # Network-stats chain collection (key counting; sync, run via to_thread)
 # --------------------------------------------------------------------------
 
-STATS_ACCOUNTS_TIMEBOX = 25.0    # System.Account is huge; partial is OK
-STATS_CHANNELS_TIMEBOX = 30.0
+STATS_ACCOUNTS_TIMEBOX = 28.0    # per-pass budget for the accounts scan
+ACCOUNTS_BATCH_KEYS = 5000       # keys per state_queryStorageAt batch
+ACCOUNTS_RESCAN_AFTER = 900.0    # keep a completed scan this long (s)
+STATS_CHANNELS_TIMEBOX = 20.0
+STATS_CHANNELS_SAMPLE_CAP = 400
+STATS_CHANNELS_SAMPLE_TIMEBOX = 10.0
 KEYS_PAGE_SIZE = 1000            # node-enforced maximum for getKeysPaged
 
 
@@ -442,28 +484,267 @@ def _count_map_keys(s, module: str, storage: str, timebox: float):
     return count, partial
 
 
-def fetch_network_stats() -> dict:
-    """Account/channel key counts + total issuance (slow: tens of seconds)."""
+def _block_timestamp_ms(s, block_number: int):
+    """Timestamp.set argument (ms) of a block, or None if unavailable."""
+    try:
+        block_hash = s.get_block_hash(block_number)
+        block = s.get_block(block_hash=block_hash)
+    except Exception:
+        return None
+    if not block:
+        return None
+    for ext in block.get("extrinsics", []):
+        value = ext.value if hasattr(ext, "value") else ext
+        call = (value or {}).get("call") or {}
+        if (
+            call.get("call_module") == "Timestamp"
+            and call.get("call_function") == "set"
+        ):
+            for arg in call.get("call_args", []):
+                if arg.get("name") == "now":
+                    return int(arg["value"])
+    return None
+
+
+def _account_free_raw(value_hex) -> int | None:
+    """Free balance from a raw System.Account value (AccountInfo SCALE).
+
+    Layout: nonce/consumers/providers/sufficients (4 x u32), then
+    AccountData.free as u128 little-endian at byte offset 16. Verified
+    byte-identical against substrate-interface decoding of the same
+    account, so no per-key decoding round-trips are needed.
+    """
+    if not value_hex:
+        return None
+    try:
+        raw = bytes.fromhex(value_hex.removeprefix("0x"))
+    except ValueError:
+        return None
+    if len(raw) < 32:
+        return None
+    return int.from_bytes(raw[16:32], "little")
+
+
+def fetch_accounts_scan() -> dict:
+    """Advance the resumable System.Account scan by one timeboxed pass.
+
+    System.Account is far too large to count + value-scan inside one
+    stats refresh (measured ~1.4k accounts/s end to end), so progress
+    lives in STATE.accounts_scan: each pass keeps paging keys (and
+    batch-fetching their values) from where the previous pass stopped.
+    Until a pass completes, the reported total is a lower bound and the
+    funded count / free-balance sum cover exactly the accounts scanned
+    so far. A completed scan is re-served for ACCOUNTS_RESCAN_AFTER
+    seconds while the next recount runs underneath.
+    """
 
     def _fn(s):
-        accounts, accounts_partial = _count_map_keys(
-            s, "System", "Account", STATS_ACCOUNTS_TIMEBOX
-        )
-        channels_total, _ = _count_map_keys(
-            s, "ComputeChannel", "Channels", STATS_CHANNELS_TIMEBOX
-        )
-        iss = s.query("Balances", "TotalIssuance")
-        issuance_raw = (
-            int(iss.value)
-            if iss is not None and iss.value is not None
-            else None
-        )
-        return {
-            "accounts": accounts,
-            "accounts_partial": accounts_partial,
-            "channels_total": channels_total,
-            "issuance_raw": issuance_raw,
+        prog = STATE.accounts_scan
+        if prog["done"] and (
+            time.monotonic() - prog["completed_monotonic"]
+            < ACCOUNTS_RESCAN_AFTER
+        ):
+            return prog["result"]
+        if prog["done"]:
+            prog.update(
+                {"cursor": None, "count": 0, "funded": 0,
+                 "free_sum_raw": 0, "done": False}
+            )
+        prefix = _map_prefix("System", "Account")
+        deadline = time.time() + STATS_ACCOUNTS_TIMEBOX
+        pending: list = []
+        # The paging cursor advances after EVERY page, independently of
+        # value commits. (An earlier version only advanced it inside
+        # commit_pending, so pages 2..5 of each batch re-fetched page 1's
+        # keys and the scan counted duplicates.)
+        cursor = prog["cursor"]
+        last_key = prog["cursor"]  # last key already accounted for
+
+        def commit_pending() -> None:
+            # Fetch values for the pending keys in one batched call and
+            # only then commit the accumulators, so a failure mid-batch
+            # leaves the scan position untouched and a retry re-reads
+            # the same keys instead of double-counting or skipping.
+            # (Batched value fetches were verified to return one change
+            # per unique key for batches of several thousand keys.)
+            if not pending:
+                return
+            result = s.rpc_request(
+                "state_queryStorageAt", [list(pending), None]
+            )["result"]
+            changes = result[0].get("changes", []) if result else []
+            funded = 0
+            free_sum = 0
+            for _key, value_hex in changes:
+                free = _account_free_raw(value_hex)
+                if free is not None:
+                    free_sum += free
+                    if free > 0:
+                        funded += 1
+            prog["count"] += len(pending)
+            prog["funded"] += funded
+            prog["free_sum_raw"] += free_sum
+            prog["cursor"] = pending[-1]
+            pending.clear()
+
+        while True:
+            result = s.rpc_request(
+                "state_getKeysPaged",
+                [prefix, KEYS_PAGE_SIZE, cursor],
+            )["result"]
+            if not result:
+                prog["done"] = True
+                break
+            raw_len = len(result)
+            cursor = result[-1]
+            # Guard against an inclusive start key re-yielding the
+            # previous page's last key.
+            if last_key is not None and result[0] == last_key:
+                result = result[1:]
+            last_key = cursor
+            pending.extend(result)
+            last_page = raw_len < KEYS_PAGE_SIZE
+            if len(pending) >= ACCOUNTS_BATCH_KEYS or last_page:
+                commit_pending()
+            if last_page:
+                prog["done"] = True
+                break
+            if time.time() > deadline:
+                break
+        commit_pending()
+        if prog["done"]:
+            prog["completed_monotonic"] = time.monotonic()
+        payload = {
+            "total": prog["count"],
+            "partial": not prog["done"],
+            "funded": prog["funded"],
+            "free_sum_raw": prog["free_sum_raw"],
         }
+        if prog["done"]:
+            prog["result"] = payload
+            return payload
+        # Recount in progress: keep serving the last completed scan.
+        return prog["result"] if prog["result"] is not None else payload
+
+    return STATS_CHAIN.call(_fn)
+
+
+def fetch_network_stats() -> dict:
+    """Validators, runtime info, block pace, channel totals + sample,
+    and total issuance. Sections fail independently: a failed section
+    reports None and the caller keeps the previous snapshot values."""
+
+    def _fn(s):
+        out = {
+            "validators": None,
+            "runtime": None,
+            "block_pace": None,
+            "channels_total": None,
+            "channels_total_partial": False,
+            "channels_sample": None,
+            "issuance_raw": None,
+        }
+        # --- validators: the active set ---
+        try:
+            vals = s.query("Session", "Validators")
+            if vals is not None and vals.value is not None:
+                out["validators"] = len(vals.value)
+        except Exception:
+            pass
+        if out["validators"] is None:
+            try:
+                count, _partial = _count_map_keys(
+                    s, "Staking", "Validators", 10.0
+                )
+                out["validators"] = count
+            except Exception:
+                pass
+        # --- runtime / client info ---
+        try:
+            rv = s.rpc_request("state_getRuntimeVersion", [])["result"] or {}
+            health = s.rpc_request("system_health", [])["result"] or {}
+            out["runtime"] = {
+                "spec_name": rv.get("specName"),
+                "spec_version": rv.get("specVersion"),
+                "impl_name": rv.get("implName"),
+                "impl_version": rv.get("implVersion"),
+                "client_version": s.rpc_request(
+                    "system_version", []
+                )["result"],
+                "peers": health.get("peers"),
+                "is_syncing": health.get("isSyncing"),
+            }
+        except Exception:
+            pass
+        # --- block pace: average block time since block 1 ---
+        try:
+            head = s.get_block_number(None)
+            ts_first = _block_timestamp_ms(s, 1)
+            ts_head = _block_timestamp_ms(s, head) if head else None
+            if ts_first and ts_head and head and head > 1:
+                avg = (ts_head - ts_first) / 1000.0 / (head - 1)
+                if avg > 0:
+                    out["block_pace"] = {
+                        "avg_block_time_seconds": round(avg, 3),
+                        "blocks_per_day": round(86400.0 / avg),
+                        "from_block": 1,
+                    }
+        except Exception:
+            pass
+        # --- channels: total key count ---
+        try:
+            total, partial = _count_map_keys(
+                s, "ComputeChannel", "Channels", STATS_CHANNELS_TIMEBOX
+            )
+            out["channels_total"] = total
+            out["channels_total_partial"] = partial
+        except Exception:
+            pass
+        # --- channels: values sample (state mix, unique miners/agents) ---
+        try:
+            by_state: dict = {}
+            miners: set = set()
+            agents: set = set()
+            seen = 0
+            started = time.time()
+            for _key, value in s.query_map(
+                "ComputeChannel", "Channels", page_size=100
+            ):
+                raw = value.value if hasattr(value, "value") else value
+                if isinstance(raw, dict):
+                    st = state_name(raw.get("state"))
+                    by_state[st] = by_state.get(st, 0) + 1
+                    if raw.get("miner"):
+                        miners.add(raw["miner"])
+                    if raw.get("agent"):
+                        agents.add(raw["agent"])
+                seen += 1
+                if seen >= STATS_CHANNELS_SAMPLE_CAP:
+                    break
+                if seen % 50 == 0 and (
+                    time.time() - started > STATS_CHANNELS_SAMPLE_TIMEBOX
+                ):
+                    break
+            out["channels_sample"] = {
+                "by_state": by_state,
+                "unique_miners": len(miners),
+                "unique_agents": len(agents),
+                "sample_size": seen,
+                "active": sum(
+                    v for k, v in by_state.items()
+                    if k in ("Open", "PendingAck")
+                ),
+            }
+        except Exception:
+            pass
+        # --- total issuance ---
+        try:
+            iss = s.query("Balances", "TotalIssuance")
+            if iss is not None and iss.value is not None:
+                out["issuance_raw"] = int(iss.value)
+        except Exception:
+            pass
+        return out
 
     return STATS_CHAIN.call(_fn)
 
@@ -873,6 +1154,7 @@ def _flop_str_to_float(value) -> float | None:
 
 async def fetch_faucet_limits(client: httpx.AsyncClient) -> dict:
     empty = {
+        "status": None,
         "daily_cap": {
             "limit": None,
             "used": None,
@@ -895,6 +1177,7 @@ async def fetch_faucet_limits(client: httpx.AsyncClient) -> dict:
             else None
         )
         return {
+            "status": f.get("status"),
             "daily_cap": {
                 "limit": cap.get("limitFlop"),
                 "used": cap.get("usedFlop"),
@@ -927,11 +1210,35 @@ async def collect_stats() -> None:
     except Exception:
         chain_part = None
     if chain_part is not None:
-        stats["accounts"] = {
-            "total": chain_part["accounts"],
-            "partial": chain_part["accounts_partial"],
-        }
-        stats["channels"]["total"] = chain_part["channels_total"]
+        if chain_part.get("validators") is not None:
+            stats["validators"] = {"count": chain_part["validators"]}
+        if chain_part.get("runtime") is not None:
+            stats["runtime"] = chain_part["runtime"]
+        if chain_part.get("block_pace") is not None:
+            stats["block_pace"] = chain_part["block_pace"]
+        if chain_part.get("channels_total") is not None:
+            # A timeboxed (partial) count is a lower bound: only let it
+            # replace the stored total when there is none yet, so the
+            # page never presents a truncated count as exact.
+            if (
+                not chain_part.get("channels_total_partial")
+                or stats["channels"]["total"] is None
+            ):
+                stats["channels"]["total"] = chain_part["channels_total"]
+                stats["channels"]["total_partial"] = bool(
+                    chain_part.get("channels_total_partial")
+                )
+        sample = chain_part.get("channels_sample")
+        if sample:
+            stats["channels"]["active_sample"] = sample["active"]
+            stats["channels"]["unique_miners_sample"] = (
+                sample["unique_miners"]
+            )
+            stats["channels"]["unique_agents_sample"] = (
+                sample["unique_agents"]
+            )
+            stats["channels"]["sample_size"] = sample["sample_size"]
+            stats["channels"]["by_state_sample"] = sample["by_state"]
         if chain_part["issuance_raw"] is not None:
             stats["issuance"] = {
                 "formatted": fmt_amount(
@@ -939,6 +1246,23 @@ async def collect_stats() -> None:
                 ),
                 "symbol": STATS_CHAIN.symbol,
             }
+
+    # --- accounts: resumable scan, advanced one pass per refresh ---
+    try:
+        accounts = await asyncio.to_thread(fetch_accounts_scan)
+    except Exception:
+        accounts = None
+    if accounts is not None:
+        stats["accounts"] = {
+            "total": accounts["total"],
+            "partial": accounts["partial"],
+            "funded": accounts["funded"],
+            "free_sum_formatted": fmt_amount(
+                accounts["free_sum_raw"], STATS_CHAIN.decimals
+            ),
+            "free_sum_raw": str(accounts["free_sum_raw"]),
+            "as_of": now_iso(),
+        }
 
     # --- public HTTP APIs ---
     async with httpx.AsyncClient(
@@ -956,6 +1280,7 @@ async def collect_stats() -> None:
     if limits["daily_cap"].get("limit") is not None:
         stats["faucet_economy"]["daily_cap"] = limits["daily_cap"]
         stats["faucet_economy"]["grants"] = limits["grants"]
+        stats["faucet_economy"]["status"] = limits.get("status")
 
     # --- faucet balance: from the main snapshot's /health fetch ---
     faucet_balance = (STATE.snapshot.get("services") or {}).get(
@@ -972,25 +1297,41 @@ async def collect_stats() -> None:
     if faucet_balance is not None:
         stats["faucet_economy"]["balance_formatted"] = faucet_balance
 
-    # --- sample-based channel stats from the latest capped scan ---
-    entries = STATE.snapshot.get("channels") or []
-    if entries:
-        stats["channels"]["active_sample"] = sum(
-            1 for e in entries if e.get("state") in ("Open", "PendingAck")
-        )
-        stats["channels"]["unique_miners_sample"] = len(
-            {e.get("miner") for e in entries if e.get("miner")}
-        )
-        stats["channels"]["unique_agents_sample"] = len(
-            {e.get("agent") for e in entries if e.get("agent")}
-        )
-        stats["channels"]["sample_size"] = len(entries)
+    # --- fallback sample: the main dashboard's capped channel scan,
+    # used only when the dedicated stats sample is unavailable ---
+    if not stats["channels"].get("sample_size"):
+        entries = STATE.snapshot.get("channels") or []
+        if entries:
+            by_state: dict = {}
+            for e in entries:
+                st = e.get("state") or "Unknown"
+                by_state[st] = by_state.get(st, 0) + 1
+            stats["channels"]["active_sample"] = sum(
+                1 for e in entries
+                if e.get("state") in ("Open", "PendingAck")
+            )
+            stats["channels"]["unique_miners_sample"] = len(
+                {e.get("miner") for e in entries if e.get("miner")}
+            )
+            stats["channels"]["unique_agents_sample"] = len(
+                {e.get("agent") for e in entries if e.get("agent")}
+            )
+            stats["channels"]["sample_size"] = len(entries)
+            stats["channels"]["by_state_sample"] = by_state
 
     # --- chain head/finalized, reused from the main snapshot ---
     chain = STATE.snapshot.get("chain") or {}
+    head = chain.get("head")
+    finalized = chain.get("finalized")
     stats["chain"] = {
-        "head": chain.get("head"),
-        "finalized": chain.get("finalized"),
+        "head": head,
+        "finalized": finalized,
+        "finality_lag": (
+            head - finalized
+            if isinstance(head, int) and isinstance(finalized, int)
+            else None
+        ),
+        "name": chain.get("name"),
     }
 
     stats["updated_at"] = now_iso()
